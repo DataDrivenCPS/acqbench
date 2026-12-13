@@ -9,6 +9,8 @@ environment, and it must not depend on a checkout of the acquirium repo.
 
 from __future__ import annotations
 
+import math
+import os
 import subprocess
 import time
 from dataclasses import dataclass
@@ -51,6 +53,40 @@ def docker_available() -> bool:
         return False
 
 
+def _tune_env() -> list[str]:
+    """TS_TUNE_* for the CPU and memory budget the harness runs under, if any.
+
+    timescaledb-tune sizes Postgres from the limits of *its own* container and
+    falls back to the host's RAM when that container has none. Inside a
+    resource-capped box (vm/benchvm) the cap sits on the box, one level up, so
+    the fallback tuned an 8 GiB box for the 30 GiB host: shared_buffers 7.6 GiB,
+    effective_cache_size 23 GiB, and the first large ingest would be OOM-killed.
+    Handing over the box's limits tunes Postgres as it would be on a VM of that
+    size. Where no limit applies (the harness on bare metal) this returns
+    nothing and timescaledb-tune detects for itself, as before.
+    """
+    env: list[str] = []
+    try:
+        with open("/sys/fs/cgroup/memory.max") as f:
+            mem = f.read().strip()
+        if mem != "max":
+            env += ["-e", f"TS_TUNE_MEMORY={int(mem) // 2**20}MB"]
+    except (OSError, ValueError):
+        pass
+
+    cpus = len(os.sched_getaffinity(0))
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()
+        if quota != "max":
+            cpus = min(cpus, max(1, math.ceil(int(quota) / int(period))))
+    except (OSError, ValueError):
+        pass
+    if cpus < (os.cpu_count() or cpus):
+        env += ["-e", f"TS_TUNE_NUM_CPUS={cpus}"]
+    return env
+
+
 def _state() -> str | None:
     p = _docker(
         ["inspect", "-f", "{{.State.Status}}", CONTAINER], check=False, timeout=30
@@ -80,6 +116,7 @@ def up(*, wait_timeout: float = 120.0) -> Postgres:
                 "-e", f"POSTGRES_PASSWORD={PG_PASSWORD}",
                 "-e", f"POSTGRES_DB={PG_DB}",
                 "-p", f"{PG_PORT}:5432",
+                *_tune_env(),
                 # tmpfs: keep disk I/O variance out of the measurement and make
                 # teardown instant. Benchmark data is disposable by definition.
                 "--tmpfs", "/var/lib/postgresql/data:rw,size=4g",

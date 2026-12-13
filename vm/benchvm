@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# benchvm: run the benchmark suite in a resource-capped box that behaves like a
+# small VM. Everything inside shares one CPU and memory budget, including the
+# containers it starts itself (the Timescale service, main's app containers).
+#
+#   vm/benchvm up                              # 4 CPUs, 8 GiB; builds the image if needed
+#   vm/benchvm up --cpus 2 --memory 4g
+#   vm/benchvm shell                           # a shell inside, in the repo
+#   vm/benchvm exec acqbench run matrices/smoke.toml
+#   vm/benchvm resize --cpus 6 --memory 12g    # on the running box, no restart
+#   vm/benchvm limits                          # what the kernel enforces right now
+#   vm/benchvm down                            # remove the box; volumes are kept
+#
+# Defaults can also come from the environment: BENCH_CPUS, BENCH_MEMORY,
+# BENCH_CPUSET. Run with no arguments for the full list of commands.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(dirname "$HERE")
+NAME=${BENCH_NAME:-acqbench-vm}
+IMAGE=${BENCH_IMAGE:-acqbench-vm:latest}
+# The repo's parent is mounted, not just the repo, so path:../acquirium refs
+# and sibling data (dpr_trailer, ...) resolve inside the box as on the host.
+WORKSPACE=${BENCH_WORKSPACE:-$(dirname "$REPO")}
+read -ra DOCKER <<< "${DOCKER:-docker}"   # e.g. DOCKER="sudo docker"
+
+VM_USER=vmuser
+WS_IN=/home/$VM_USER/$(basename "$WORKSPACE")
+
+die() { echo "benchvm: $*" >&2; exit 1; }
+say() { echo "benchvm: $*" >&2; }
+d() { "${DOCKER[@]}" "$@"; }
+
+[[ $REPO == "$WORKSPACE"/* ]] || die "$REPO is not inside BENCH_WORKSPACE=$WORKSPACE"
+REPO_IN=$WS_IN/${REPO#"$WORKSPACE"/}
+
+exists()  { d container inspect "$NAME" > /dev/null 2>&1; }
+running() { [[ $(d container inspect -f '{{.State.Running}}' "$NAME" 2> /dev/null) == true ]]; }
+
+# --- parsing -----------------------------------------------------------------
+
+# 8g, 8G, 8gb, 8GiB, 512m, 1.5g or plain bytes -> bytes
+to_bytes() {
+  local s=${1,,}
+  s=${s%ib}
+  s=${s%b}
+  [[ $s =~ ^[0-9]*\.?[0-9]+[kmgt]?$ ]] || die "not a size: $1 (try 8g or 8192m)"
+  awk -v s="$s" 'BEGIN {
+    u = substr(s, length(s)); n = s + 0
+    m = (u == "k") ? 2^10 : (u == "m") ? 2^20 : (u == "g") ? 2^30 : (u == "t") ? 2^40 : 1
+    printf "%.0f\n", n * m }'
+}
+
+human() { numfmt --to=iec-i --suffix=B "$1"; }
+
+check_cpus() {
+  [[ $1 =~ ^[0-9]*\.?[0-9]+$ ]] && awk -v c="$1" 'BEGIN { exit !(c > 0) }' \
+    || die "not a CPU count: $1"
+}
+
+ceil() { awk -v c="$1" 'BEGIN { printf "%d", (c == int(c)) ? c : int(c) + 1 }'; }
+
+# Reads --cpus/--memory/--cpuset into CPUS, MEM_BYTES and CPUSET_ARG (empty if
+# not given), starting from whatever CPUS and MEM already hold. LIMIT_FLAGS
+# says whether any flag was given at all.
+parse_limits() {
+  CPUSET_ARG=
+  LIMIT_FLAGS=0
+  while (($#)); do
+    case $1 in
+      --cpus) CPUS=${2:?--cpus needs a value}; shift 2 ;;
+      --cpus=*) CPUS=${1#*=}; shift ;;
+      --memory | --mem) MEM=${2:?--memory needs a value}; shift 2 ;;
+      --memory=* | --mem=*) MEM=${1#*=}; shift ;;
+      --cpuset) CPUSET_ARG=${2:?--cpuset needs a value}; shift 2 ;;
+      --cpuset=*) CPUSET_ARG=${1#*=}; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+    LIMIT_FLAGS=1
+  done
+  check_cpus "$CPUS"
+  MEM_BYTES=$(to_bytes "$MEM")
+}
+
+# --- CPU sets ------------------------------------------------------------------
+
+# "0-3,8,10-11" -> "0 1 2 3 8 10 11"
+expand_cpus() {
+  local part a b i out=() parts=()
+  IFS=, read -ra parts <<< "$1"
+  for part in "${parts[@]}"; do
+    if [[ $part == *-* ]]; then
+      a=${part%-*} b=${part#*-}
+      for ((i = a; i <= b; i++)); do out+=("$i"); done
+    elif [[ -n $part ]]; then
+      out+=("$part")
+    fi
+  done
+  echo "${out[*]}"
+}
+
+p_cores() { [[ -r /sys/devices/cpu_core/cpus ]] && expand_cpus "$(cat /sys/devices/cpu_core/cpus)"; }
+
+# The n CPUs to pin to. On a hybrid CPU (P-cores + E-cores, like this host's
+# Core Ultra 7 265F) performance cores come first: left to float, threads land
+# on either kind and the same workload measures differently from rep to rep.
+# Highest-numbered first, because CPU 0 takes most of the host's interrupts.
+pick_cpuset() {
+  local n=$1 c fast slow picked=()
+  fast=$(p_cores) || true
+  if [[ -n $fast ]]; then
+    slow=$(expand_cpus "$(cat /sys/devices/cpu_atom/cpus 2> /dev/null || true)")
+  else
+    fast=$(expand_cpus "$(cat /sys/devices/system/cpu/online)")
+    slow=
+  fi
+  for c in $(printf '%s\n' $fast | sort -rn) $(printf '%s\n' $slow | sort -rn); do
+    (( ${#picked[@]} < n )) || break
+    picked+=("$c")
+  done
+  (( ${#picked[@]} == n )) || die "asked for $n CPUs; this host has ${#picked[@]}"
+  printf '%s\n' "${picked[@]}" | sort -n | paste -sd, -
+}
+
+# auto -> pick from the host's cores; none -> no pinning; else an explicit list.
+resolve_cpuset() {
+  case $1 in
+    auto) pick_cpuset "$(ceil "$CPUS")" ;;
+    none) echo ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# "4,5,6,7" -> "4 P-cores"; empty on a CPU without core types.
+core_types() {
+  local fast c p=0 e=0
+  fast=" $(p_cores) " || true
+  [[ $fast == "  " ]] && return 0
+  for c in $(expand_cpus "$1"); do
+    if [[ $fast == *" $c "* ]]; then p=$((p + 1)); else e=$((e + 1)); fi
+  done
+  local P="$p P-core$( ((p == 1)) || echo s)" E="$e E-core$( ((e == 1)) || echo s)"
+  if ((p && e)); then
+    echo "$P + $E; mixed core types, so per-thread speed varies"
+  elif ((p)); then
+    echo "$P"
+  else
+    echo "$E"
+  fi
+}
+
+describe_cpuset() {
+  local list=$1 types
+  [[ -n $list ]] || { echo "unpinned"; return; }
+  types=$(core_types "$list")
+  echo "pinned to $list${types:+ ($types)}"
+}
+
+# --- the box -------------------------------------------------------------------
+
+wait_ready() {
+  local _
+  for _ in $(seq 120); do
+    d exec "$NAME" docker info > /dev/null 2>&1 && return 0
+    running || die "$NAME exited; see: ${DOCKER[*]} logs $NAME"
+    sleep 0.5
+  done
+  say "the inner Docker engine is not up after 60 s (the Timescale backend needs it);" \
+    "see: ${DOCKER[*]} exec $NAME tail /var/log/dockerd.log"
+}
+
+# New volumes come up root-owned; hand them to vmuser. Then install the harness
+# into its own venv, once per container.
+bootstrap() {
+  d exec "$NAME" chown "$VM_USER:$VM_USER" "$REPO_IN/venvs" "/home/$VM_USER/.cache"
+  d exec -u "$VM_USER" -w "$REPO_IN" "$NAME" bash -c '
+    [ -x "$ACQBENCH_VENV/bin/acqbench" ] && exit 0
+    echo "benchvm: installing the acqbench harness into $ACQBENCH_VENV" >&2
+    uv venv -q --python 3.12 "$ACQBENCH_VENV" &&
+      uv pip install -q --python "$ACQBENCH_VENV/bin/python" -e ".[plot,pg]" pytest'
+}
+
+apply_limits() {
+  local cpuset
+  cpuset=$(resolve_cpuset "$1")
+  # docker update ignores an empty --cpuset-cpus, so unpinning means listing
+  # every CPU. --memory-swap equal to --memory means no swap.
+  d update --cpus "$CPUS" --memory "$MEM_BYTES" --memory-swap "$MEM_BYTES" \
+    --cpuset-cpus "${cpuset:-$(cat /sys/devices/system/cpu/online)}" "$NAME" > /dev/null
+  # /dev/shm is a mount, which docker update leaves alone; keep it at half of RAM.
+  d exec "$NAME" mount -o "remount,size=$((MEM_BYTES / 2))" /dev/shm
+  say "limits now: $CPUS CPUs, $(describe_cpuset "$cpuset"); $(human "$MEM_BYTES") memory, no swap"
+}
+
+cmd_build() {
+  d build -t "$IMAGE" --build-arg "UID=$(id -u)" --build-arg "GID=$(id -g)" "$@" "$HERE"
+}
+
+cmd_up() {
+  CPUS=${BENCH_CPUS:-4}
+  MEM=${BENCH_MEMORY:-8g}
+  parse_limits "$@"
+  local mode=${CPUSET_ARG:-${BENCH_CPUSET:-auto}} cpuset
+
+  if exists; then
+    running && die "$NAME is already running. Change its limits with 'resize', or 'down' it first."
+    say "starting the existing $NAME"
+    d start "$NAME" > /dev/null
+    wait_ready
+    ((LIMIT_FLAGS)) && apply_limits "$mode"
+    bootstrap
+    cmd_limits
+    return
+  fi
+
+  d image inspect "$IMAGE" > /dev/null 2>&1 || { say "no $IMAGE image yet; building it"; cmd_build; }
+  cpuset=$(resolve_cpuset "$mode")
+  mkdir -p "$REPO/venvs" # mount point for the box's own venvs volume
+
+  local args=(
+    run -d --name "$NAME" --hostname "$NAME"
+    # Docker-in-Docker needs a privileged container with its own cgroup
+    # namespace; the inner engine's containers then nest under this one's
+    # cgroup and share its limits.
+    --privileged --cgroupns private
+    --cpus "$CPUS"
+    # Equal memory and memory+swap: no swap, so hitting the cap is a clean
+    # OOM kill as on a swapless VM, not a slow slide into swapping.
+    --memory "$MEM_BYTES" --memory-swap "$MEM_BYTES"
+    # /dev/shm at half of RAM, as on a VM (Ray keeps its object store there).
+    # What is stored in it counts against --memory.
+    --shm-size "$((MEM_BYTES / 2))"
+    --stop-timeout 60
+    -v "$WORKSPACE:$WS_IN"
+    # The host's venvs/ holds venvs built for another interpreter (or another
+    # OS); the box keeps its own.
+    -v "$NAME-venvs:$REPO_IN/venvs"
+    -v "$NAME-cache:/home/$VM_USER/.cache"
+    -v "$NAME-docker:/var/lib/docker"
+    -w "$REPO_IN"
+  )
+  [[ -n $cpuset ]] && args+=(--cpuset-cpus "$cpuset")
+  d "${args[@]}" "$IMAGE" > /dev/null
+  say "started $NAME: $CPUS CPUs, $(describe_cpuset "$cpuset"); $(human "$MEM_BYTES") memory, no swap"
+  wait_ready
+  bootstrap
+  cmd_limits
+}
+
+cmd_resize() {
+  running || die "$NAME is not running"
+  local nano mem cur_set mode
+  read -r nano mem cur_set < <(d container inspect \
+    -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.CpusetCpus}}' "$NAME")
+  CPUS=$(awk -v n="$nano" 'BEGIN { printf "%g", n / 1e9 }')
+  MEM=$mem
+  parse_limits "$@"
+  ((LIMIT_FLAGS)) || die "usage: benchvm resize [--cpus N] [--memory SIZE] [--cpuset auto|none|LIST]"
+  # A pinned box stays pinned (re-picked for the new count), an unpinned one
+  # stays unpinned, unless --cpuset says otherwise.
+  if [[ -n $CPUSET_ARG ]]; then
+    mode=$CPUSET_ARG
+  elif [[ -n $cur_set && $cur_set != "$(cat /sys/devices/system/cpu/online)" ]]; then
+    mode=auto
+  else
+    mode=none
+  fi
+  apply_limits "$mode"
+  cmd_limits
+}
+
+cmd_limits() {
+  running || die "$NAME is not running"
+  local eff types
+  d exec "$NAME" benchvm-limits
+  eff=$(d exec "$NAME" cat /sys/fs/cgroup/cpuset.cpus.effective)
+  types=$(core_types "$eff")
+  [[ -z $types ]] || printf '%-16s %s\n' "core types" "$types"
+}
+
+cmd_shell() {
+  running || die "$NAME is not running; start it with: vm/benchvm up"
+  d exec -it -u "$VM_USER" -w "$REPO_IN" "$NAME" bash
+}
+
+cmd_exec() {
+  (($#)) || die "usage: benchvm exec COMMAND [ARGS...]"
+  running || die "$NAME is not running; start it with: vm/benchvm up"
+  local tty=()
+  [[ -t 0 && -t 1 ]] && tty=(-it)
+  d exec "${tty[@]}" -u "$VM_USER" -w "$REPO_IN" "$NAME" "$@"
+}
+
+cmd_down() {
+  exists || { say "$NAME does not exist"; return 0; }
+  d stop "$NAME" > /dev/null
+  d rm "$NAME" > /dev/null
+  say "removed $NAME; volumes kept: $NAME-venvs, $NAME-cache, $NAME-docker"
+}
+
+cmd_destroy() {
+  local ans
+  if [[ ${1:-} != --yes ]]; then
+    [[ -t 0 ]] || die "destroy deletes the per-ref venvs, the uv cache and the inner Docker images; pass --yes"
+    read -rp "Remove $NAME and delete its volumes (per-ref venvs, uv cache, inner Docker images)? [y/N] " ans
+    [[ $ans == [yY]* ]] || exit 1
+  fi
+  cmd_down
+  d volume rm -f "$NAME-venvs" "$NAME-cache" "$NAME-docker" > /dev/null
+  say "deleted the $NAME volumes"
+}
+
+usage() {
+  cat << EOF
+usage: vm/benchvm COMMAND [OPTIONS]
+
+  build [DOCKER BUILD ARGS]   build the $IMAGE image
+  up [LIMITS]                 start the box (builds the image first if needed)
+  shell                       interactive shell inside, in the repo, as $VM_USER
+  exec COMMAND [ARGS...]      run one command inside, in the repo, as $VM_USER
+  resize LIMITS               change the limits of the running box, no restart
+  limits                      show the limits the kernel enforces right now
+  stats                       one docker stats sample for the box
+  down                        stop and remove the box; volumes are kept
+  destroy [--yes]             down, and delete the volumes too
+
+LIMITS
+  --cpus N          CPU quota; fractions allowed            (default: BENCH_CPUS or 4)
+  --memory SIZE     RAM, no swap: 8g, 8192m, ...            (default: BENCH_MEMORY or 8g)
+  --cpuset MODE     auto  pin to N cores, P-cores first     (default: BENCH_CPUSET or auto)
+                    none  no pinning; threads float over every host CPU
+                    LIST  pin to these CPUs, e.g. 0-3 or 4,5,6,7
+
+Workspace: $WORKSPACE is mounted at $WS_IN.
+EOF
+}
+
+cmd=${1:-help}
+shift || true
+case $cmd in
+  build) cmd_build "$@" ;;
+  up) cmd_up "$@" ;;
+  shell) cmd_shell ;;
+  exec) cmd_exec "$@" ;;
+  resize) cmd_resize "$@" ;;
+  limits) cmd_limits ;;
+  stats) d stats --no-stream "$NAME" ;;
+  down) cmd_down ;;
+  destroy) cmd_destroy "$@" ;;
+  help | -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

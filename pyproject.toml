@@ -24,6 +24,10 @@ plot = [
     "matplotlib>=3.8",
     "pandas>=2.2",
 ]
+# Direct Postgres access for timescale_bench/ (acquirium itself is never imported).
+pg = [
+    "psycopg[binary]>=3.3",
+]
 
 [project.scripts]
 acqbench = "acqbench.cli:app"
